@@ -1,5 +1,5 @@
 /*
- *  SoilMonitoring.ino - SoilMonitoring on the ambient via LTE for Low-Power Sensing
+ *  SoilMonitoring.ino - Soil monitoring on Adafruit IO via LTE for Low-Power Sensing
  *  Author Interested-In-Spresense
  *
  *  This library is free software; you can redistribute it and/or
@@ -18,9 +18,9 @@
  */
 
 #include <LowPower.h>
-#include <Arduino.h>
-#include "Ambient_SpresenseLTEM.h"
-
+#include <SDHCI.h>
+#include <LTE.h>
+#include <ArduinoMqttClient.h>
 #include <SoftwareSerial.h>
 #include "SLT5006.h"
 
@@ -32,51 +32,93 @@ static const uint8_t ENABLE_PIN = 2;
 SoftwareSerial sw(RX_PIN, TX_PIN);
 SLT5006 Sensor(sw, ENABLE_PIN);
 
-/* Change the settings according to your sim card */
-#define APN_NAME "meeq.io"
-#define APN_USRNAME "meeq"
-#define APN_PASSWD "meeq"
+// Change the settings according to your SIM card.
+#define APP_LTE_APN "iijmio.jp"
+#define APP_LTE_USER_NAME "mio@iij"
+#define APP_LTE_PASSWORD "iij"
+#define APP_LTE_AUTH_TYPE LTE_NET_AUTHTYPE_CHAP
+#define APP_LTE_IP_TYPE LTE_NET_IPTYPE_V4V6
+#define APP_LTE_RAT LTE_NET_RAT_CATM
 
-/* Change the settings accroding to your ambient channel */
-#define AMBI_CHANNEL XXXXXXXXX
-#define AMBI_WRITEKEY "XXXXXXXXXXXXXXX"
+// Change the settings according to your Adafruit IO account.
+#define IO_USERNAME "YOUR_ADAFRUIT_IO_USERNAME"
+#define IO_KEY "YOUR_ADAFRUIT_IO_KEY"
+#define ADAFRUIT_BROKER "io.adafruit.com"
+#define ADAFRUIT_PORT 8883
+#define ADAFRUIT_ROOT_CA "adafruit-ca.der"
 
-// Deep sleep interval settings (adjust as needed)
+#define TEMPERATURE_TOPIC IO_USERNAME "/feeds/temperature"
+#define VWC_TOPIC IO_USERNAME "/feeds/vwc"
+#define EC_PORE_TOPIC IO_USERNAME "/feeds/ec-pore"
+
+// Deep sleep interval settings (adjust as needed).
 #define LOW_POWER_SLEEP_SEC 3600
 //#define LOW_POWER_SLEEP_SEC 3
 
+SDClass theSD;
 LTE lteAccess;
-LTEClient lteClient;
-Ambient_SpresenseLTEM theAmbient(lteAccess, lteClient);
+LTETLSClient tlsClient;
+MqttClient mqttClient(tlsClient);
 
 static bool doAttach()
 {
-  while (true) {
-    if (lteAccess.begin() != LTE_SEARCHING) {
-      Serial.println("Could not transition to LTE_SEARCHING.");
-      return false;
-    }
+  while (lteAccess.begin() != LTE_SEARCHING) {
+    Serial.println("Could not transition to LTE_SEARCHING.");
+    return false;
+  }
 
-    if (lteAccess.attach(APN_NAME, APN_USRNAME, APN_PASSWD) == LTE_READY) {
-      Serial.println("attach succeeded.");
-      return true;
-    }
-
+  if (lteAccess.attach(APP_LTE_RAT,
+                       APP_LTE_APN,
+                       APP_LTE_USER_NAME,
+                       APP_LTE_PASSWORD,
+                       APP_LTE_AUTH_TYPE,
+                       APP_LTE_IP_TYPE,
+                       false) != LTE_CONNECTING) {
     Serial.println("An error occurred, shutdown and try again.");
     lteAccess.shutdown();
     sleep(1);
+    return false;
   }
+
+  Serial.println("Attempting to connect to network.");
+
+  while (lteAccess.getStatus() != LTE_READY) {
+    if (lteAccess.getStatus() == LTE_ERROR) {
+      Serial.println("LTE attach failed; shutdown and retry.");
+      lteAccess.shutdown();
+      return false;
+    }
+    sleep(1);
+  }
+
+  Serial.println("attach succeeded.");
+  return true;
 }
 
 static void sleepForLowPower()
 {
+  mqttClient.stop();
+  lteAccess.shutdown();
   Serial.print("Going to deep sleep for ");
   Serial.print(LOW_POWER_SLEEP_SEC);
   Serial.println(" sec.");
-  theAmbient.end();
-  lteAccess.shutdown();
   delay(100);
   LowPower.deepSleep(LOW_POWER_SLEEP_SEC);
+}
+
+static bool publishFloat(const char* topic, float value)
+{
+  String payload(value, 4);
+  Serial.print("Sending message to topic: ");
+  Serial.println(topic);
+  Serial.print("Publish: ");
+  Serial.println(payload);
+
+  if (!mqttClient.beginMessage(topic, (unsigned long)payload.length())) {
+    return false;
+  }
+  mqttClient.print(payload);
+  return mqttClient.endMessage() != 0;
 }
 
 void setup()
@@ -84,20 +126,21 @@ void setup()
   Serial.begin(115200);
   Serial.println("Wake up!");
 
-  // Initialize LowPower API before using deep sleep.
   LowPower.begin();
   Serial.println("lowpower begin!");
 
   Serial.println("SLT5006 sample_softserial start");
-
   Sensor.begin(ENABLE_PIN);
   Sensor.enable();
 
-  if (!doAttach()) {
-    Serial.println("LTE attach failed");
-    theAmbient.end();
-    lteAccess.shutdown();
-    while(1);
+  while (!theSD.begin()) {
+    Serial.println("SD init failed; retrying.");
+    sleep(1);
+  }
+
+  while (!doAttach()) {
+    Serial.println("LTE attach failed; retrying.");
+    sleep(1);
   }
 
   uint8_t major, minor, rev;
@@ -110,68 +153,70 @@ void setup()
     Serial.println("version get failed");
   }
 
-  if (!theAmbient.begin(AMBI_CHANNEL, AMBI_WRITEKEY)) {
-    Serial.println("theAmbient begin failed");
-    theAmbient.end();
-    lteAccess.shutdown();
-    while(1);
+  File rootCert = theSD.open(ADAFRUIT_ROOT_CA, FILE_READ);
+  if (!rootCert) {
+    Serial.println("ERROR: CA file not found!");
+    sleepForLowPower();
   }
-  Serial.println("Ambient begin!");
 
+  Serial.print("CA file size = ");
+  Serial.println(rootCert.size());
+  tlsClient.setCACert(rootCert, rootCert.size());
+  rootCert.close();
+
+  mqttClient.setUsernamePassword(IO_USERNAME, IO_KEY);
+
+  Serial.print("Attempting to connect to the MQTT broker: ");
+  Serial.println(ADAFRUIT_BROKER);
+
+  if (!mqttClient.connect(ADAFRUIT_BROKER, ADAFRUIT_PORT)) {
+    Serial.print("MQTT connection failed! Error code = ");
+    Serial.println(mqttClient.connectError());
+    sleepForLowPower();
+  }
+
+  Serial.println("You're connected to the MQTT broker!");
 }
 
 void loop()
 {
-  unsigned long data = 0;
-  while (data == 0) {
-    data = lteAccess.getTime();
-    if (data == 0) {
-      sleep(1);
-    }
-  }
-
   if (!Sensor.send()) {
     Serial.println("send failed");
-    delay(1000);
-    return;
+    sleep(3);
+    sleepForLowPower();
   }
 
   if (!Sensor.receive(5000)) {
     Serial.println("receive failed");
-    delay(1000);
-    return;
+    sleep(3);
+    sleepForLowPower();
   }
 
-  float t = Sensor.temp();
-  float v = Sensor.vwc();
-  float e = Sensor.ec_pore();
+  float temperature = Sensor.temp();
+  float vwc = Sensor.vwc();
+  float ecPore = Sensor.ec_pore();
 
-  theAmbient.set(1, t);
-  theAmbient.set(2, v);
-  theAmbient.set(3, e);
-  bool ret = theAmbient.send();
+  bool temperatureOk = publishFloat(TEMPERATURE_TOPIC, temperature);
+  bool vwcOk = publishFloat(VWC_TOPIC, vwc);
+  bool ecPoreOk = publishFloat(EC_PORE_TOPIC, ecPore);
 
   Serial.print("Temp[degC]=");
-  Serial.print(t, 4);
+  Serial.print(temperature, 4);
   Serial.print(", VWC[%]=");
-  Serial.print(v, 1);
+  Serial.print(vwc, 4);
   Serial.print(", EC_PORE[dS/m]=");
-  Serial.println(e, 3);
+  Serial.println(ecPore, 4);
 
-  if (ret == 0) {
-      Serial.println("*** ERROR! LTE reboot! ***\n");
-      theAmbient.end();
-      lteAccess.shutdown();
-      while(1) {
-        Serial.println("Connecting Network...");
-        if (doAttach()) {
-          break;
-        }
-      }
+  if (!temperatureOk || !vwcOk || !ecPoreOk) {
+    Serial.println("*** ERROR! LTE reboot! ***");
+    mqttClient.stop();
+    lteAccess.shutdown();
+    while (!doAttach()) {
+      Serial.println("Connecting Network...");
+      sleep(1);
+    }
   }
 
   sleep(3);
-
   sleepForLowPower();
-
 }
