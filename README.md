@@ -166,6 +166,29 @@ Software serial communication examples
 
 ------------------------------------------------------------------------
 
+### LowPower/LTE/
+
+LTE通信と低消費電力機能を利用したスケッチ\
+Low-power LTE communication sketches
+
+-   `AdafruitIOTemplate/`\
+    Adafruit IOへランダムな`data`値を送信するテンプレート\
+    Sends a random `data` value to Adafruit IO
+
+-   `SoilMonitoring/`\
+    SLT5006で土壌温度、VWC、EC_POREを測定しAdafruit IOへ送信\
+    Sends soil temperature, VWC, and EC_PORE to Adafruit IO via MQTT
+
+-   `CommTemplate/`\
+    LTE経由でMQTTメッセージを送信するテンプレート\
+    LTE MQTT communication template
+
+-   `AmbientTemplate/`\
+    LTE経由でAmbientへデータを送信するテンプレート\
+    LTE data-sending template for Ambient
+
+------------------------------------------------------------------------
+
 ## 注意 / Notes
 
 -   スケッチごとに前提条件が異なります\
